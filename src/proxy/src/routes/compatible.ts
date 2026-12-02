@@ -13,6 +13,7 @@ import {
   type CapturedResponseBody,
   type ErrorDiagnosticContext,
 } from '../diagnostics/errorDiagnostics.js';
+import type { CopilotAuthContext } from '../copilot/copilotAuth.js';
 import { copilotAuthManager, CopilotAuthNotReadyError } from '../copilot/copilotAuthManager.js';
 import {
   assertModelSupportsPath,
@@ -33,6 +34,7 @@ import {
   prepareImageAttachments,
   sanitizeAttachmentName,
 } from '../copilot/imageAttachments.js';
+import { evaluateDangerousToolUses } from '../copilot/safeguardsClassifier.js';
 import {
   estimateInputTokens,
   isTokenCountFallbackStatus,
@@ -42,7 +44,15 @@ import {
 } from './claudeCodeCompat.js';
 import { resolveClaudeCodeOptimized } from './claudeCodeMode.js';
 import { containsImageContent } from './imageContent.js';
+import { resolveInteractionId } from './interactionId.js';
 import { resolveRequestIntent } from './requestIntent.js';
+import {
+  extractAndStripSafeguards,
+  extractToolUsesFromMessageResponse,
+  unavailableSafeguardResults,
+  type SafeguardsRequestContext,
+} from './safeguards.js';
+import { SafeguardsSseRelay } from './safeguardsStream.js';
 
 export const compatibleRouter = Router();
 const requestStatsLogger = new Logger('request-stats');
@@ -200,7 +210,7 @@ async function handleForward(req: Request, res: Response, path: CopilotApiPath):
   const requestedModel = typeof body.model === 'string' ? body.model : undefined;
   try {
     if (!requestedModel) throw new CopilotModelPathError('Request body must include a string "model".');
-    const prepared = prepareForward(req, path, body, claudeCodeOptimized);
+    const prepared = prepareForward(req, identity, path, body, claudeCodeOptimized);
     if (prepared.preflightError) {
       await recordRequestStat({ identity, path, model: requestedModel, success: false, failureReason: prepared.preflightError.message });
       sendAnthropicError(res, prepared.preflightError.status, prepared.preflightError.type, prepared.preflightError.message);
@@ -213,7 +223,10 @@ async function handleForward(req: Request, res: Response, path: CopilotApiPath):
       await sendUpstreamContentRejection(req, res, upstream.response, upstream.request, { identity, path, model }, diagnostics);
       return;
     }
-    await pipeAndRecord(upstream.response, upstream.request, res, { identity, path, model }, diagnostics, prepared.pipeOptions);
+    const pipeOptions: PipeOptions | undefined = prepared.safeguards
+      ? { ...prepared.pipeOptions, safeguards: { context: prepared.safeguards, copilot: upstream.copilot } }
+      : prepared.pipeOptions;
+    await pipeAndRecord(upstream.response, upstream.request, res, { identity, path, model }, diagnostics, pipeOptions);
   } catch (err) {
     if (!(err instanceof HandledUpstreamStreamError)) {
       await recordRequestStat({ identity, path, model: requestedModel, success: false, failureReason: errorMessage(err) });
@@ -236,7 +249,7 @@ async function handleCountTokens(req: Request, res: Response, claudeCodeOptimize
   const requestedModel = typeof body.model === 'string' ? body.model : undefined;
   try {
     if (!requestedModel) throw new CopilotModelPathError('Request body must include a string "model".');
-    const prepared = prepareForward(req, path, body, claudeCodeOptimized);
+    const prepared = prepareForward(req, identity, path, body, claudeCodeOptimized);
     if (prepared.preflightError) {
       await recordRequestStat({ identity, path, model: requestedModel, success: false, failureReason: prepared.preflightError.message });
       sendAnthropicError(res, prepared.preflightError.status, prepared.preflightError.type, prepared.preflightError.message);
@@ -287,6 +300,7 @@ export async function recordTokenCountFallbackFailure(
 
 function prepareForward(
   req: Request,
+  identity: string,
   path: CopilotApiPath,
   body: Record<string, unknown>,
   claudeCodeOptimized: boolean,
@@ -294,22 +308,42 @@ function prepareForward(
   body: Record<string, unknown>;
   forwardOptions?: ForwardCopilotRequestOptions;
   pipeOptions?: PipeOptions;
+  safeguards?: SafeguardsRequestContext;
   preflightError?: { status: number; type: string; message: string };
 } {
+  const getHeader = (name: string): string | undefined => req.get(name);
   if (!claudeCodeOptimized || !path.startsWith('/v1/messages')) {
+    const intent = resolveRequestIntent(path, body, getHeader);
+    const interactionId = resolveInteractionId(identity, path, body, getHeader);
+    const requestModel = typeof body.model === 'string' ? body.model : '';
+    const extracted = extractAndStripSafeguards(path, body, config.safeguardsMode, { requestModel, interactionId });
     return {
-      body,
+      body: extracted.body,
       forwardOptions: {
-        initiator: resolveRequestIntent(path, body, req.get('x-initiator')).initiator,
-        visionRequest: containsImageContent(path, body),
+        initiator: intent.initiator,
+        interactionType: intent.interactionType,
+        interactionId,
+        visionRequest: containsImageContent(path, extracted.body),
       },
+      safeguards: extracted.safeguards,
     };
   }
   const prepared = prepareClaudeCodeMessagesRequest(req, body, { tokenCounting: path === '/v1/messages/count_tokens' });
+  const interactionId = resolveInteractionId(identity, path, prepared.body, getHeader);
+  const requestModel = typeof prepared.body.model === 'string' ? prepared.body.model : '';
+  const extracted = extractAndStripSafeguards(path, prepared.body, config.safeguardsMode, {
+    requestModel,
+    interactionId,
+    transcriptMessages: body.messages,
+  });
   return {
-    body: prepared.body,
-    forwardOptions: prepared.forwardOptions,
-    pipeOptions: { claudeCodeOptimized: true, requestBody: prepared.body },
+    body: extracted.body,
+    forwardOptions: {
+      ...prepared.forwardOptions,
+      interactionId,
+    },
+    pipeOptions: { claudeCodeOptimized: true, requestBody: extracted.body },
+    safeguards: extracted.safeguards,
     preflightError: prepared.preflightError,
   };
 }
@@ -321,7 +355,7 @@ async function forwardAuthenticated(
   model: string,
   diagnostics: ErrorDiagnosticContext,
   options?: ForwardCopilotRequestOptions,
-): Promise<{ response: globalThis.Response; request: PreparedCopilotRequest; tokenValid: boolean }> {
+): Promise<{ copilot: CopilotAuthContext; response: globalThis.Response; request: PreparedCopilotRequest; tokenValid: boolean }> {
   const copilot = await copilotAuthManager.getAuth(identity);
   try {
     await assertModelSupportsPath(copilot, path, model, diagnostics);
@@ -346,7 +380,7 @@ async function forwardAuthenticated(
     // No automatic retry: evicting lets the next request re-upload instead of reusing a bad URL.
     evictImageAttachments(identity, attachments.attachmentKeys);
   }
-  return { response, request, tokenValid };
+  return { copilot, response, request, tokenValid };
 }
 
 /**
@@ -429,7 +463,12 @@ export async function pipeAndRecord(
       await recordRequestStat({ ...stat, success: false, failureReason: `HTTP ${upstream.status}` });
       return;
     }
-    res.send(body.buffer);
+    const outboundBody = upstream.ok && contentType.includes('application/json') && options.safeguards
+      ? await applyNonStreamingSafeguards(body.buffer, text, options.safeguards, res)
+      : body.buffer;
+    if (!res.destroyed && !res.writableEnded) {
+      res.send(outboundBody);
+    }
     const usage = parseUsage(text);
     await recordRequestStat({
       ...stat,
@@ -444,19 +483,32 @@ export async function pipeAndRecord(
   const capture = new DiagnosticBodyCapture();
   const decoder = new TextDecoder();
   let sseBuffer = '';
-  const filterCopilotDone = options.claudeCodeOptimized && contentType.includes('text/event-stream');
+  const filterCopilotDone = Boolean(options.claudeCodeOptimized && contentType.includes('text/event-stream'));
+  const safeguardsRelay = upstream.ok && contentType.includes('text/event-stream') && options.safeguards
+    ? new SafeguardsSseRelay({
+      res,
+      filterCopilotDone,
+      onEvent: (eventText) => collectSseEventUsage(eventText, usage),
+      evaluate: (toolUses) => withResponseDisconnectSignal(res, (signal) =>
+        evaluateDangerousToolUses(options.safeguards!.copilot, options.safeguards!.context, toolUses, { signal }),
+      ),
+    })
+    : undefined;
   for (;;) {
     let result: { done: boolean; value?: Uint8Array };
     try {
       result = await reader.read();
     } catch (err) {
+      safeguardsRelay?.abortFlush();
       const streamError = new ResponseStreamReadError(err, capture.result(false));
       await handleStreamReadFailure(upstream, upstreamRequest, res, stat, diagnostics, streamError);
       throw new HandledUpstreamStreamError(err);
     }
     if (result.done || !result.value) break;
     capture.add(result.value);
-    if (filterCopilotDone) {
+    if (safeguardsRelay) {
+      safeguardsRelay.push(decoder.decode(result.value, { stream: true }));
+    } else if (filterCopilotDone) {
       sseBuffer = forwardSseEvents(sseBuffer + decoder.decode(result.value, { stream: true }), res, usage);
     } else {
       sseBuffer = collectSseUsage(sseBuffer + decoder.decode(result.value, { stream: true }), usage);
@@ -464,7 +516,10 @@ export async function pipeAndRecord(
     }
   }
   const remaining = decoder.decode();
-  if (filterCopilotDone) {
+  if (safeguardsRelay) {
+    if (remaining) safeguardsRelay.push(remaining);
+    await safeguardsRelay.finish();
+  } else if (filterCopilotDone) {
     if (remaining) sseBuffer = forwardSseEvents(sseBuffer + remaining, res, usage);
     flushSseRemainder(sseBuffer, res, usage);
   } else {
@@ -473,7 +528,7 @@ export async function pipeAndRecord(
   }
   const capturedBody = capture.result(true);
   if (!upstream.ok) await recordHttpFailure(diagnostics, upstreamRequest, upstream, capturedBody);
-  res.end();
+  if (!res.writableEnded) res.end();
   await recordRequestStat({
     ...stat,
     success: upstream.ok,
@@ -485,6 +540,49 @@ export async function pipeAndRecord(
 interface PipeOptions {
   claudeCodeOptimized?: boolean;
   requestBody?: Record<string, unknown>;
+  safeguards?: {
+    context: SafeguardsRequestContext;
+    copilot: CopilotAuthContext;
+  };
+}
+
+async function applyNonStreamingSafeguards(
+  originalBuffer: Buffer,
+  responseText: string,
+  safeguards: NonNullable<PipeOptions['safeguards']>,
+  res: Response,
+): Promise<Buffer> {
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    parsed = recordField(JSON.parse(responseText));
+  } catch {
+    return originalBuffer;
+  }
+  if (!parsed || Array.isArray(parsed.safeguard_results)) {
+    return originalBuffer;
+  }
+
+  const extracted = extractToolUsesFromMessageResponse(parsed);
+  const results = extracted.valid
+    ? await withResponseDisconnectSignal(res, (signal) =>
+      evaluateDangerousToolUses(safeguards.copilot, safeguards.context, extracted.toolUses, { signal }),
+    )
+    : unavailableSafeguardResults();
+
+  return Buffer.from(JSON.stringify({ ...parsed, safeguard_results: results }), 'utf8');
+}
+
+async function withResponseDisconnectSignal<T>(res: Response, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  if (typeof res.once === 'function') res.once('close', onClose);
+  try {
+    return await run(controller.signal);
+  } finally {
+    if (typeof res.off === 'function') res.off('close', onClose);
+  }
 }
 
 interface BufferedResponseBody {

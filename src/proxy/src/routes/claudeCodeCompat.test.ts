@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Request } from 'express';
+import { config } from '../config.js';
 import { estimateInputTokens, prepareClaudeCodeMessagesRequest, preprocessClaudeCodeMessagesBody } from './claudeCodeCompat.js';
 
 test('keeps text outside a tool result that contains a tool reference', () => {
@@ -76,13 +77,23 @@ test('classifies an optimized generated continuation as agent initiated', () => 
 });
 
 test('lets a valid incoming initiator override optimized compact inference', () => {
-  const prepared = prepareClaudeCodeMessagesRequest(request(' User '), {
+  const prepared = prepareClaudeCodeMessagesRequest(request({ 'x-initiator': ' User ' }), {
     model: 'claude-opus-4.7',
     messages: [{ role: 'user', content: '<compact-summary>state</compact-summary>' }],
   });
 
   assert.equal(prepared.forwardOptions.initiator, 'user');
-  assert.equal(prepared.forwardOptions.interactionType, 'conversation-other');
+  assert.equal(prepared.forwardOptions.interactionType, 'conversation-compaction');
+});
+
+test('marks Claude Code subagent requests with conversation-subagent and agent initiator', () => {
+  const prepared = prepareClaudeCodeMessagesRequest(request({ 'x-claude-code-agent-id': 'agent-42' }), {
+    model: 'claude-opus-4.7',
+    messages: [{ role: 'user', content: 'Inspect tests.' }],
+  });
+
+  assert.equal(prepared.forwardOptions.initiator, 'agent');
+  assert.equal(prepared.forwardOptions.interactionType, 'conversation-subagent');
 });
 
 test('estimates image blocks at a fixed token cost instead of their base64 length', () => {
@@ -108,8 +119,29 @@ test('estimates image blocks at a fixed token cost instead of their base64 lengt
   assert.ok(withImages < withoutImages + 2 * 1600 + 50, `estimate ${withImages} should not count base64 bytes`);
 });
 
-function request(initiator?: string): Request {
-  const header = (name: string): string | undefined =>
-    name.toLowerCase() === 'x-initiator' ? initiator : undefined;
+test('strips dangerous-tool-use beta unless safeguardsMode is off', () => {
+  const originalMode = config.safeguardsMode;
+  try {
+    config.safeguardsMode = 'classifier';
+    const stripped = prepareClaudeCodeMessagesRequest(
+      request({ 'anthropic-beta': 'interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03' }),
+      { model: 'claude-opus-4.7', messages: [{ role: 'user', content: 'Hi' }] },
+    );
+    assert.equal(stripped.forwardOptions.anthropicBeta, 'interleaved-thinking-2025-05-14');
+
+    config.safeguardsMode = 'off';
+    const passthrough = prepareClaudeCodeMessagesRequest(
+      request({ 'anthropic-beta': 'interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03' }),
+      { model: 'claude-opus-4.7', messages: [{ role: 'user', content: 'Hi' }] },
+    );
+    assert.equal(passthrough.forwardOptions.anthropicBeta, 'interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03');
+  } finally {
+    config.safeguardsMode = originalMode;
+  }
+});
+
+function request(headers: Record<string, string> = {}): Request {
+  const lower = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  const header = (name: string): string | undefined => lower.get(name.toLowerCase());
   return { get: header, header } as Request;
 }

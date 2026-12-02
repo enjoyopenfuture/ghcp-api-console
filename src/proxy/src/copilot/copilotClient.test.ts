@@ -34,6 +34,7 @@ test('uses OpenCode headers and isolates model caches by identity', async () => 
     await forwardCopilotRequest(alice, '/responses', { model: 'gpt-5', input: 'hello' }, {
       initiator: 'agent',
       visionRequest: true,
+      interactionId: '11111111-2222-5333-8444-555555555555',
       interactionType: 'agent-session-name-generation',
     });
 
@@ -44,13 +45,19 @@ test('uses OpenCode headers and isolates model caches by identity', async () => 
     assert.equal(headers.get('User-Agent'), config.opencodeUserAgent);
     assert.equal(headers.get('X-GitHub-Api-Version'), config.githubApiVersion);
     assert.equal(headers.get('Openai-Intent'), 'conversation-edits');
+    assert.match(headers.get('X-Request-Id') ?? '', /^[0-9a-f-]{36}$/);
+    assert.equal(headers.get('X-Interaction-Id'), '11111111-2222-5333-8444-555555555555');
+    assert.notEqual(headers.get('X-Request-Id'), headers.get('X-Interaction-Id'));
     assert.equal(headers.get('x-initiator'), 'agent');
     assert.equal(headers.get('Copilot-Vision-Request'), 'true');
     assert.equal(headers.get('X-Interaction-Type'), 'agent-session-name-generation');
 
     await validateCopilotOauthToken('test-import', 'candidate-token');
     const validation = requests[4]!;
-    assert.equal(new Headers(validation.init?.headers).get('Authorization'), 'Bearer candidate-token');
+    const validationHeaders = new Headers(validation.init?.headers);
+    assert.equal(validationHeaders.get('Authorization'), 'Bearer candidate-token');
+    assert.equal(validationHeaders.get('X-Interaction-Id'), null);
+    assert.equal(validationHeaders.get('X-Interaction-Type'), null);
   } finally {
     globalThis.fetch = originalFetch;
   }

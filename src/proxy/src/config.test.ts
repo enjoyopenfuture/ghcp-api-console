@@ -42,12 +42,13 @@ test('parses image upload settings and the inbound request body limit', async (t
   const MIB = 1024 * 1024;
   const cases: Array<{ name: string; env: Record<string, string>; expected?: object; error?: RegExp }> = [
     {
-      name: 'defaults target github.com uploads with a 64 MiB limit',
+      name: 'defaults target github.com uploads with a 64 MiB limit and 2026-08-01 API version',
       env: {},
       expected: {
         imageUploadMode: 'always',
         copilotAttachmentUploadUrl: 'https://uploads.github.com/copilot/chat/attachments',
         maxRequestBodyBytes: 64 * MIB,
+        githubApiVersion: '2026-08-01',
       },
     },
     {
@@ -57,6 +58,7 @@ test('parses image upload settings and the inbound request body limit', async (t
         imageUploadMode: 'auto',
         copilotAttachmentUploadUrl: 'https://uploads.acme.ghe.com/copilot/chat/attachments',
         maxRequestBodyBytes: 8 * MIB,
+        githubApiVersion: '2026-08-01',
       },
     },
     {
@@ -71,7 +73,60 @@ test('parses image upload settings and the inbound request body limit', async (t
       const result = loadConfig(
         env,
         'JSON.stringify({ imageUploadMode: config.imageUploadMode, ' +
-          'copilotAttachmentUploadUrl: config.copilotAttachmentUploadUrl, maxRequestBodyBytes: config.maxRequestBodyBytes })',
+          'copilotAttachmentUploadUrl: config.copilotAttachmentUploadUrl, maxRequestBodyBytes: config.maxRequestBodyBytes, ' +
+          'githubApiVersion: config.githubApiVersion })',
+      );
+
+      assert.equal(result.error, undefined);
+      if (error) {
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, error);
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), expected);
+      }
+    });
+  }
+});
+
+test('parses safeguards settings with classifier defaults and validation', async (t) => {
+  const cases: Array<{ name: string; env: Record<string, string>; expected?: object; error?: RegExp }> = [
+    {
+      name: 'defaults to classifier mode with auto model selection and 25s timeout',
+      env: {},
+      expected: {
+        safeguardsMode: 'classifier',
+        safeguardsClassifierModel: null,
+        safeguardsTimeoutSeconds: 25,
+      },
+    },
+    {
+      name: 'accepts explicit mode, classifier model, and timeout',
+      env: {
+        PROXY_SAFEGUARDS_MODE: ' STRIP ',
+        PROXY_SAFEGUARDS_CLASSIFIER_MODEL: ' claude-haiku-4.5 ',
+        PROXY_SAFEGUARDS_TIMEOUT_SECONDS: '15',
+      },
+      expected: {
+        safeguardsMode: 'strip',
+        safeguardsClassifierModel: 'claude-haiku-4.5',
+        safeguardsTimeoutSeconds: 15,
+      },
+    },
+    {
+      name: 'rejects an unknown safeguards mode',
+      env: { PROXY_SAFEGUARDS_MODE: 'bypass' },
+      error: /Invalid PROXY_SAFEGUARDS_MODE "bypass"\. Expected "classifier", "strip", or "off"\./,
+    },
+  ];
+
+  for (const { name, env, expected, error } of cases) {
+    await t.test(name, () => {
+      const result = loadConfig(
+        env,
+        'JSON.stringify({ safeguardsMode: config.safeguardsMode, ' +
+          'safeguardsClassifierModel: config.safeguardsClassifierModel ?? null, ' +
+          'safeguardsTimeoutSeconds: config.safeguardsTimeoutSeconds })',
       );
 
       assert.equal(result.error, undefined);

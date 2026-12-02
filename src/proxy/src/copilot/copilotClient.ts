@@ -40,6 +40,7 @@ export interface ForwardCopilotRequestOptions {
   anthropicBeta?: string;
   visionRequest?: boolean;
   initiator?: 'user' | 'agent';
+  interactionId?: string;
   interactionType?: string;
 }
 
@@ -135,11 +136,12 @@ export function prepareCopilotRequest(
   });
 }
 
-export function executePreparedCopilotRequest(request: PreparedCopilotRequest): Promise<Response> {
+export function executePreparedCopilotRequest(request: PreparedCopilotRequest, signal?: AbortSignal): Promise<Response> {
   return fetch(request.url, {
     method: request.method,
     headers: request.headers,
     body: request.body,
+    signal,
   });
 }
 
@@ -165,6 +167,14 @@ export async function assertModelSupportsPath(
 
 export function modelSupportsPath(model: ModelInfo, path: CopilotApiPath): boolean {
   return inferSupportedPaths(model).includes(modelCapabilityPath(path));
+}
+
+export function preferredModelPath(
+  model: ModelInfo,
+  preferred: readonly CopilotApiPath[] = ['/chat/completions', '/v1/messages', '/responses'],
+): CopilotApiPath | undefined {
+  const supported = inferSupportedPaths(model);
+  return preferred.find((path) => supported.includes(path));
 }
 
 async function getModelsSnapshot(
@@ -323,6 +333,7 @@ function copilotHeaders(
   if (options.anthropicVersion) headers['anthropic-version'] = options.anthropicVersion;
   if (options.anthropicBeta) headers['anthropic-beta'] = options.anthropicBeta;
   if (options.visionRequest) headers['Copilot-Vision-Request'] = 'true';
+  if (options.interactionId) headers['X-Interaction-Id'] = options.interactionId;
   if (options.interactionType) headers['X-Interaction-Type'] = options.interactionType;
   return headers;
 }

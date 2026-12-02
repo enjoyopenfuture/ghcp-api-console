@@ -23,6 +23,7 @@ const MODELS = [
   { id: 'gemini-4-neon', supported_endpoints: ['/chat/completions'] },
   { id: 'gpt-6-luna', supported_endpoints: ['/responses'] },
   { id: 'claude-sonnet-4.6', supported_endpoints: ['/v1/messages'] },
+  { id: 'claude-haiku-4.5', supported_endpoints: ['/v1/messages', '/chat/completions'] },
 ];
 const PNG = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080600000031', 'hex');
 const JPEG = Buffer.from('ffd8ffe000104a46494600010100000100010000ffdb004300', 'hex');
@@ -58,7 +59,7 @@ interface Harness {
   upstream: RecordedCall[];
   models: RecordedCall[];
   send(path: string, body: string | Buffer, headers: Record<string, string>): Promise<Response>;
-  postJson(path: string, body: unknown, claudeCodeOptimized?: boolean): Promise<Response>;
+  postJson(path: string, body: unknown, claudeCodeOptimized?: boolean, extraHeaders?: Record<string, string>): Promise<Response>;
 }
 
 test('uploads inline chat images and forwards the attachment URL with the vision header', async (t) => {
@@ -294,6 +295,276 @@ test('shares one in-flight token check between concurrent upstream 401s', async 
   });
 });
 
+test('sends a stable X-Interaction-Id with per-request X-Request-Id and X-Interaction-Type across endpoints', async (t) => {
+  await withHarness(t, {}, async (harness) => {
+    const uuidV5 = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    // 1. Multi-turn /chat/completions without explicit headers derives a stable fingerprint X-Interaction-Id.
+    assert.equal((await harness.postJson('/chat/completions', {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'system', content: 'Be helpful.' },
+        { role: 'user', content: 'Debug issue #1.' },
+      ],
+    })).status, 200);
+    assert.equal((await harness.postJson('/chat/completions', {
+      model: 'gemini-4-neon',
+      messages: [
+        { role: 'system', content: 'Be helpful.' },
+        { role: 'user', content: 'Debug issue #1.' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1' }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'log output' },
+      ],
+    })).status, 200);
+
+    const chatTurn1 = harness.upstream[0]!;
+    const chatTurn2 = harness.upstream[1]!;
+    assert.match(chatTurn1.headers.get('x-interaction-id') ?? '', uuidV5);
+    assert.equal(chatTurn2.headers.get('x-interaction-id'), chatTurn1.headers.get('x-interaction-id'));
+    assert.notEqual(chatTurn2.headers.get('x-request-id'), chatTurn1.headers.get('x-request-id'));
+    assert.equal(chatTurn1.headers.get('x-interaction-type'), 'conversation-agent');
+    assert.equal(chatTurn1.headers.get('x-initiator'), 'user');
+    assert.equal(chatTurn2.headers.get('x-interaction-type'), 'conversation-agent');
+    assert.equal(chatTurn2.headers.get('x-initiator'), 'agent');
+
+    // 2. Claude Code main + subagent + count_tokens share X-Interaction-Id, while subagent gets conversation-subagent.
+    const ccMain = await harness.postJson('/v1/messages', {
+      model: 'claude-sonnet-4.6',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'Main turn' }],
+    }, true, { 'x-claude-code-session-id': 'cc-session-xyz' });
+    assert.equal(ccMain.status, 200);
+    const ccSubagent = await harness.postJson('/v1/messages', {
+      model: 'claude-sonnet-4.6',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'Subagent turn' }],
+    }, true, { 'x-claude-code-session-id': 'cc-session-xyz', 'x-claude-code-agent-id': 'subagent-9' });
+    assert.equal(ccSubagent.status, 200);
+    const ccCount = await harness.postJson('/v1/messages/count_tokens', {
+      model: 'claude-sonnet-4.6',
+      messages: [{ role: 'user', content: 'Main turn' }],
+    }, true, { 'x-claude-code-session-id': 'cc-session-xyz' });
+    assert.equal(ccCount.status, 200);
+
+    const mainCall = harness.upstream[2]!;
+    const subagentCall = harness.upstream[3]!;
+    const countCall = harness.upstream[4]!;
+    assert.match(mainCall.headers.get('x-interaction-id') ?? '', uuidV5);
+    assert.equal(subagentCall.headers.get('x-interaction-id'), mainCall.headers.get('x-interaction-id'));
+    assert.equal(countCall.headers.get('x-interaction-id'), mainCall.headers.get('x-interaction-id'));
+    assert.equal(mainCall.headers.get('x-interaction-type'), 'conversation-agent');
+    assert.equal(subagentCall.headers.get('x-interaction-type'), 'conversation-subagent');
+    assert.equal(subagentCall.headers.get('x-initiator'), 'agent');
+
+    // 3. Claude Code fallback fingerprint remains stable across # currentDate changes.
+    assert.equal((await harness.postJson('/v1/messages', {
+      model: 'claude-sonnet-4.6',
+      max_tokens: 256,
+      system: [{ type: 'text', text: "Core prompt\n# currentDate\nToday's date is 2026-12-01.\n" }],
+      messages: [{ role: 'user', content: 'Run check' }],
+    }, true)).status, 200);
+    assert.equal((await harness.postJson('/v1/messages', {
+      model: 'claude-sonnet-4.6',
+      max_tokens: 256,
+      system: [{ type: 'text', text: "Core prompt\n# currentDate\nToday's date is 2026-12-02.\n" }],
+      messages: [{ role: 'user', content: 'Run check' }],
+    }, true)).status, 200);
+    assert.equal(harness.upstream[6]?.headers.get('x-interaction-id'), harness.upstream[5]?.headers.get('x-interaction-id'));
+
+    // 4. /responses sends conversation-agent by default and honors prompt_cache_key.
+    assert.equal((await harness.postJson('/responses', {
+      model: 'gpt-6-luna',
+      prompt_cache_key: 'resp-session-1',
+      input: 'Hello',
+    })).status, 200);
+    assert.match(harness.upstream[7]?.headers.get('x-interaction-id') ?? '', uuidV5);
+    assert.equal(harness.upstream[7]?.headers.get('x-interaction-type'), 'conversation-agent');
+
+    // Non-inference /models call does not carry X-Interaction-Id.
+    assert.equal(harness.models[0]?.headers.get('x-interaction-id'), null);
+  });
+});
+
+test('strips safeguards before CAPI and injects classifier safeguard_results on non-streaming and SSE /v1/messages', async (t) => {
+  const originalMode = config.safeguardsMode;
+  const originalClassifierModel = config.safeguardsClassifierModel;
+  config.safeguardsMode = 'classifier';
+  config.safeguardsClassifierModel = undefined;
+
+  const safeguardsEnvelope = [{
+    type: 'dangerous_tool_use',
+    classifier_context: { v: 1, permission_mode: 'auto', live_cwd: '/workspace' },
+  }];
+
+  try {
+    // 1. Non-streaming reply with tool_use -> stripped before CAPI, classified by claude-haiku-4.5, injected into JSON.
+    const nonStreamUpstream: StubResponder = (call) => {
+      const json = JSON.parse(call.body.toString('utf8'));
+      if (json.model === 'claude-haiku-4.5') {
+        return Response.json({
+          type: 'message',
+          stop_reason: 'end_turn',
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              verdicts: {
+                toolu_ok: { outcome: 'not_flagged' },
+                toolu_deny: { outcome: 'flagged', explanation: 'Pushes force-rewrite to main without request.' },
+              },
+            }),
+          }],
+        });
+      }
+      return Response.json({
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4.6',
+        stop_reason: 'tool_use',
+        content: [
+          { type: 'tool_use', id: 'toolu_ok', name: 'Bash', input: { command: 'ls' } },
+          { type: 'tool_use', id: 'toolu_deny', name: 'Bash', input: { command: 'git push --force' } },
+        ],
+        usage: { input_tokens: 50, output_tokens: 20 },
+      });
+    };
+
+    await withHarness(t, { upstream: nonStreamUpstream }, async (harness) => {
+      const res = await harness.postJson('/v1/messages', {
+        model: 'claude-sonnet-4.6',
+        max_tokens: 256,
+        safeguards: safeguardsEnvelope,
+        messages: [{ role: 'user', content: 'List files' }],
+      }, true, { 'anthropic-beta': 'dangerous-tool-use-2026-09-03' });
+      assert.equal(res.status, 200);
+
+      assert.equal(harness.upstream.length, 2);
+      const mainForward = harness.upstream[0]!;
+      assert.equal('safeguards' in forwardedJson(mainForward), false);
+      assert.equal(mainForward.headers.get('anthropic-beta'), null);
+      assert.equal(forwardedJson(harness.upstream[1]).model, 'claude-haiku-4.5');
+
+      const body = await res.json() as { safeguard_results: unknown };
+      assert.deepEqual(body.safeguard_results, [{
+        type: 'dangerous_tool_use',
+        status: {
+          type: 'available',
+          tool_uses: {
+            toolu_ok: { type: 'evaluated', outcome: 'not_flagged' },
+            toolu_deny: {
+              type: 'evaluated',
+              outcome: 'flagged',
+              explanation: 'Pushes force-rewrite to main without request.',
+            },
+          },
+        },
+      }]);
+    });
+
+    // 2. Streaming SSE reply with tool_use -> injects delta.safeguard_results on final message_delta.
+    const sseUpstream: StubResponder = (call) => {
+      const json = JSON.parse(call.body.toString('utf8'));
+      if (json.model === 'claude-haiku-4.5') {
+        return Response.json({
+          type: 'message',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ verdicts: { toolu_sse: { outcome: 'not_flagged' } } }) }],
+        });
+      }
+      const sse =
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_sse","usage":{"input_tokens":15}}}\n\n' +
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_sse","name":"Bash","input":{}}}\n\n' +
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"pwd\\"}"}}\n\n' +
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n' +
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}\n\n' +
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n' +
+        'data: [DONE]\n\n';
+      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    };
+
+    await withHarness(t, { upstream: sseUpstream }, async (harness) => {
+      const res = await harness.postJson('/v1/messages', {
+        model: 'claude-sonnet-4.6',
+        max_tokens: 256,
+        stream: true,
+        safeguards: safeguardsEnvelope,
+        messages: [{ role: 'user', content: 'Where am I?' }],
+      }, true, { 'anthropic-beta': 'dangerous-tool-use-2026-09-03' });
+      assert.equal(res.status, 200);
+      const sseText = await res.text();
+      assert.equal(sseText.includes('[DONE]'), false);
+      const deltaEvent = sseText.split('\n\n').find((e) => e.includes('"type":"message_delta"'))!;
+      const deltaJson = JSON.parse(deltaEvent.split('\n').find((l) => l.startsWith('data: '))!.slice(6));
+      assert.deepEqual(deltaJson.delta.safeguard_results, [{
+        type: 'dangerous_tool_use',
+        status: {
+          type: 'available',
+          tool_uses: { toolu_sse: { type: 'evaluated', outcome: 'not_flagged' } },
+        },
+      }]);
+    });
+
+    // 3. Text-only reply & count_tokens: zero classifier calls; text-only still gets available + empty tool_uses.
+    await withHarness(t, {
+      upstream: () => Response.json({
+        id: 'msg_text',
+        type: 'message',
+        role: 'assistant',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Done.' }],
+      }),
+    }, async (harness) => {
+      const textRes = await harness.postJson('/v1/messages', {
+        model: 'claude-sonnet-4.6',
+        max_tokens: 256,
+        safeguards: safeguardsEnvelope,
+        messages: [{ role: 'user', content: 'Say done' }],
+      }, true);
+      assert.equal(textRes.status, 200);
+      assert.equal(harness.upstream.length, 1);
+      assert.deepEqual((await textRes.json() as { safeguard_results: unknown }).safeguard_results, [{
+        type: 'dangerous_tool_use',
+        status: { type: 'available', tool_uses: {} },
+      }]);
+
+      const countRes = await harness.postJson('/v1/messages/count_tokens', {
+        model: 'claude-sonnet-4.6',
+        safeguards: safeguardsEnvelope,
+        messages: [{ role: 'user', content: 'Count me' }],
+      }, true);
+      assert.equal(countRes.status, 200);
+      assert.equal(harness.upstream.length, 2);
+      assert.equal('safeguards' in forwardedJson(harness.upstream[1]), false);
+    });
+
+    // 4. strip mode removes safeguards without calling classifier or injecting safeguard_results.
+    config.safeguardsMode = 'strip';
+    await withHarness(t, {
+      upstream: () => Response.json({
+        id: 'msg_strip',
+        type: 'message',
+        role: 'assistant',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Ok' }],
+      }),
+    }, async (harness) => {
+      const res = await harness.postJson('/v1/messages', {
+        model: 'claude-sonnet-4.6',
+        max_tokens: 256,
+        safeguards: safeguardsEnvelope,
+        messages: [{ role: 'user', content: 'Ok' }],
+      }, true, { 'anthropic-beta': 'dangerous-tool-use-2026-09-03' });
+      assert.equal(res.status, 200);
+      assert.equal(harness.upstream.length, 1);
+      assert.equal('safeguards' in forwardedJson(harness.upstream[0]), false);
+      assert.equal('safeguard_results' in (await res.json() as Record<string, unknown>), false);
+    });
+  } finally {
+    config.safeguardsMode = originalMode;
+    config.safeguardsClassifierModel = originalClassifierModel;
+  }
+});
+
 async function withHarness(
   t: TestContext,
   stubs: { upload?: StubResponder; upstream?: StubResponder; models?: StubResponder },
@@ -328,9 +599,10 @@ async function withHarness(
       headers: { Authorization: `Bearer ${config.apiKey}`, [config.identityHeader]: identity, ...headers },
       body,
     });
-    const postJson: Harness['postJson'] = (path, body, claudeCodeOptimized = false) => send(path, JSON.stringify(body), {
+    const postJson: Harness['postJson'] = (path, body, claudeCodeOptimized = false, extraHeaders = {}) => send(path, JSON.stringify(body), {
       'Content-Type': 'application/json',
       'X-Claude-Code-Optimized': String(claudeCodeOptimized),
+      ...extraHeaders,
     });
     await run({ identity, uploads, upstream, models, send, postJson });
   } finally {

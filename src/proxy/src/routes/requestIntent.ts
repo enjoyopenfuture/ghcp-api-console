@@ -1,23 +1,29 @@
 import type { CopilotApiPath } from '../copilot/copilotClient.js';
+import { hasSubagentHeader, type HeaderGetter } from './interactionId.js';
 
 export type RequestInitiator = 'user' | 'agent';
 
 export interface RequestIntent {
   initiator: RequestInitiator;
-  interactionType?: string;
+  interactionType: string;
 }
 
 export const AUTOMATIC_CONTINUE_PROMPT = 'Please continue.';
+const VALID_INTERACTION_TYPE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 
 export function resolveRequestIntent(
   path: CopilotApiPath,
   body: Record<string, unknown>,
-  incomingInitiator?: string,
+  incoming?: string | HeaderGetter,
 ): RequestIntent {
-  const inferred = inferRequestIntent(path, body);
+  const getHeader: HeaderGetter | undefined = typeof incoming === 'function' ? incoming : undefined;
+  const incomingInitiator = typeof incoming === 'function' ? incoming('x-initiator') : incoming;
+  const incomingInteractionType = getHeader ? getHeader('x-interaction-type') : undefined;
+  const subagent = hasSubagentHeader(getHeader);
+  const inferred = inferRequestIntent(path, body, subagent);
   return {
-    ...inferred,
     initiator: parseInitiator(incomingInitiator) ?? inferred.initiator,
+    interactionType: parseInteractionType(incomingInteractionType) ?? inferred.interactionType,
   };
 }
 
@@ -26,30 +32,40 @@ function parseInitiator(value: string | undefined): RequestInitiator | undefined
   return normalized === 'user' || normalized === 'agent' ? normalized : undefined;
 }
 
-function inferRequestIntent(path: CopilotApiPath, body: Record<string, unknown>): RequestIntent {
-  if (path.startsWith('/v1/messages')) return inferMessagesIntent(body);
-  if (path === '/chat/completions') return inferChatCompletionsIntent(body);
-  return inferResponsesIntent(body);
+function parseInteractionType(value: string | undefined): string | undefined {
+  const normalized = value?.trim().toLowerCase();
+  return normalized && VALID_INTERACTION_TYPE.test(normalized) ? normalized : undefined;
 }
 
-function inferMessagesIntent(body: Record<string, unknown>): RequestIntent {
-  if (isCompactRequest(body)) return { initiator: 'agent', interactionType: 'conversation-other' };
+function inferRequestIntent(path: CopilotApiPath, body: Record<string, unknown>, subagent: boolean): RequestIntent {
+  if (path.startsWith('/v1/messages')) return inferMessagesIntent(body, subagent);
+  if (path === '/chat/completions') return inferChatCompletionsIntent(body, subagent);
+  return inferResponsesIntent(body, subagent);
+}
+
+function inferMessagesIntent(body: Record<string, unknown>, subagent: boolean): RequestIntent {
+  if (isCompactRequest(body)) return { initiator: 'agent', interactionType: 'conversation-compaction' };
+
+  const interactionType = subagent ? 'conversation-subagent' : 'conversation-agent';
+  if (subagent) return { initiator: 'agent', interactionType };
 
   const last = lastRecord(body.messages);
-  if (last && containsBlockType(last.content, 'tool_result')) return { initiator: 'agent' };
-  if (last && collectText(last.content).trim() === AUTOMATIC_CONTINUE_PROMPT) return { initiator: 'agent' };
-  return { initiator: 'user' };
+  if (last && containsBlockType(last.content, 'tool_result')) return { initiator: 'agent', interactionType };
+  if (last && collectText(last.content).trim() === AUTOMATIC_CONTINUE_PROMPT) return { initiator: 'agent', interactionType };
+  return { initiator: 'user', interactionType };
 }
 
-function inferChatCompletionsIntent(body: Record<string, unknown>): RequestIntent {
+function inferChatCompletionsIntent(body: Record<string, unknown>, subagent: boolean): RequestIntent {
+  const interactionType = subagent ? 'conversation-subagent' : 'conversation-agent';
   const last = lastRecord(body.messages);
-  return { initiator: last?.role === 'tool' ? 'agent' : 'user' };
+  return { initiator: subagent || last?.role === 'tool' ? 'agent' : 'user', interactionType };
 }
 
-function inferResponsesIntent(body: Record<string, unknown>): RequestIntent {
+function inferResponsesIntent(body: Record<string, unknown>, subagent: boolean): RequestIntent {
+  const interactionType = subagent ? 'conversation-subagent' : 'conversation-agent';
   const last = lastRecord(body.input);
   const type = typeof last?.type === 'string' ? last.type : undefined;
-  return { initiator: type?.endsWith('_call_output') ? 'agent' : 'user' };
+  return { initiator: subagent || type?.endsWith('_call_output') ? 'agent' : 'user', interactionType };
 }
 
 function isCompactRequest(body: Record<string, unknown>): boolean {

@@ -34,6 +34,12 @@ export interface ProxyConfig {
   imageUploadMode: 'always' | 'auto' | 'off';
   /** Inbound JSON body limit, also the cap for raw request bytes kept for diagnostics. */
   maxRequestBodyBytes: number;
+  /** Claude Code auto-mode safeguards handling: classifier, strip, or off (passthrough). */
+  safeguardsMode: 'classifier' | 'strip' | 'off';
+  /** Optional explicit Copilot model ID for safeguards evaluation; auto-selected when omitted. */
+  safeguardsClassifierModel?: string;
+  /** Timeout in seconds for a single safeguards classifier call. */
+  safeguardsTimeoutSeconds: number;
   opencodeUserAgent: string;
   githubApiVersion: string;
 }
@@ -75,9 +81,12 @@ export const config: ProxyConfig = {
   copilotAttachmentUploadUrl: attachmentUploadUrl(githubBaseUrl),
   imageUploadMode: readImageUploadMode(process.env.PROXY_IMAGE_UPLOAD_MODE),
   maxRequestBodyBytes: readPositiveInteger(process.env.PROXY_MAX_REQUEST_BODY_MB, 64) * 1024 * 1024,
+  safeguardsMode: readSafeguardsMode(process.env.PROXY_SAFEGUARDS_MODE),
+  safeguardsClassifierModel: readOptionalString(process.env.PROXY_SAFEGUARDS_CLASSIFIER_MODEL),
+  safeguardsTimeoutSeconds: readPositiveInteger(process.env.PROXY_SAFEGUARDS_TIMEOUT_SECONDS, 25),
   opencodeUserAgent: readOptionalString(process.env.OPENCODE_USER_AGENT)
     ?? `opencode/${readOptionalString(process.env.OPENCODE_VERSION) ?? '1.0.0'}`,
-  githubApiVersion: readOptionalString(process.env.GITHUB_API_VERSION) ?? '2026-06-01',
+  githubApiVersion: readOptionalString(process.env.GITHUB_API_VERSION) ?? '2026-08-01',
 };
 
 if (config.storageDriver === 'mysql' && !config.mysqlUrl) {
@@ -122,6 +131,12 @@ function readImageUploadMode(value: string | undefined): ProxyConfig['imageUploa
   const normalized = value?.trim().toLowerCase() || 'always';
   if (normalized === 'always' || normalized === 'auto' || normalized === 'off') return normalized;
   throw new Error(`Invalid PROXY_IMAGE_UPLOAD_MODE "${value}". Expected "always", "auto", or "off".`);
+}
+
+function readSafeguardsMode(value: string | undefined): ProxyConfig['safeguardsMode'] {
+  const normalized = value?.trim().toLowerCase() || 'classifier';
+  if (normalized === 'classifier' || normalized === 'strip' || normalized === 'off') return normalized;
+  throw new Error(`Invalid PROXY_SAFEGUARDS_MODE "${value}". Expected "classifier", "strip", or "off".`);
 }
 
 function attachmentUploadUrl(githubBaseUrl: GithubBaseUrl): string {

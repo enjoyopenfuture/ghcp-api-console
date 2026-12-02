@@ -115,9 +115,12 @@ Proxy 通过 `dotenv/config` 读取环境变量。未设置时使用 `src/config
 | `COPILOT_API_BASE_URL` | `https://api.githubcopilot.com` / 同 | 否 | Copilot API base URL；GitHub.com 用默认值，GHE.com 为 `https://copilot-api.<sub>.ghe.com`。 |
 | `OPENCODE_VERSION` | `1.0.0` / `1.18.4` | 否 | 生成 `User-Agent: opencode/<version>`。 |
 | `OPENCODE_USER_AGENT` | 未设置 / 未设置 | 否 | 显式覆盖完整 User-Agent；非空时优先于 `OPENCODE_VERSION`。 |
-| `GITHUB_API_VERSION` | `2026-06-01` / 同 | 否 | `X-GitHub-Api-Version` 请求头。 |
+| `GITHUB_API_VERSION` | `2026-08-01` / 同 | 否 | `X-GitHub-Api-Version` 请求头。 |
 | `PROXY_IMAGE_UPLOAD_MODE` | `always` / `always` | 否 | 内联 base64 图片上传为 Copilot 附件 URL 的策略：`always`、`auto` 或 `off`；非法值启动失败。详见[图片上传](#图片上传)。 |
 | `PROXY_MAX_REQUEST_BODY_MB` | `64` / `64` | 否 | Proxy 自身的入站 JSON body 上限（MiB），必须为正整数；原先固定为 20 MB。客户端仍以内联 base64 发图，因此它决定单个请求能携带多少、多大的图片；仅用于保护 Proxy 内存，超限返回 JSON 413。 |
+| `PROXY_SAFEGUARDS_MODE` | `classifier` / `classifier` | 否 | Claude Code Auto Mode 服务端 `safeguards` 适配模式：`classifier`（默认，成对剥离并由 Proxy 内置分类器回填 `safeguard_results`）、`strip`（仅成对剥离防 CAPI 400）或 `off`（原样透传 `safeguards` 与 `dangerous-tool-use-*`）；非法值启动失败。 |
+| `PROXY_SAFEGUARDS_CLASSIFIER_MODEL` | 未设置 / 未设置 | 否 | 显式指定用于 `safeguards` 评估的 Copilot 模型 ID；未设置时按当前账号 `/models` 自动选择轻量模型（优先 `claude-haiku-5.5` / `claude-haiku-4.5` / `gpt-4.1-mini` / `gpt-4o-mini` / `gpt-5-mini`，最终兜底当前主请求模型）。 |
+| `PROXY_SAFEGUARDS_TIMEOUT_SECONDS` | `25` / `25` | 否 | 单次 `safeguards` 分类器评估超时秒数（正整数）；超时时按 fail-closed 标记 `unavailable/timeout`。 |
 
 ### `.env` 与 runtime Settings
 
@@ -194,7 +197,11 @@ X-Internal-Token: <INTERNAL_API_TOKEN>
 - 403 作为 seat/组织策略错误透传，不清除 token。附件上传（自动上传或透传接口）返回的 401 不清除 token。
 - 未知 identity 会触发初始化并返回 202：`{ error: { code: "account_initializing", ... } }`。
 - 不支持的路径返回 404，并列出当前支持路径。
-- 所有 POST 转发都会向 Copilot 发送 `x-initiator`。若入站 `x-initiator` 去除首尾空白并忽略大小写后为 `user` 或 `agent`，Proxy 会优先采用并规范为小写；其他值不会透传，而是回退到请求内容判断。无合法 header 时，Anthropic Messages 的末条 `tool_result`、compact/summary 和自动 `Please continue.`，Chat Completions 的末条 `role:"tool"`，以及 Responses 的末条 `*_call_output` 输入会判为 `agent`，其余请求判为 `user`。该规则同时适用于直接转发和 Claude Code 优化模式。
+- 所有 POST 转发都会向 Copilot 发送 `x-initiator`、`X-Interaction-Id` 和 `X-Interaction-Type`（同时保持 `X-Request-Id` 为每次请求独立的随机 UUID）：
+  - `x-initiator`：若入站 `x-initiator` 去除首尾空白并忽略大小写后为 `user` 或 `agent`，Proxy 会优先采用并规范为小写；其他值不会透传，而是回退到请求内容与子代理头判断。无合法 header 时，subagent 请求（含 `x-claude-code-agent-id` / `x-opencode-parent-session-id` / `x-parent-session-id`）、Anthropic Messages 的末条 `tool_result`、compact/summary 和自动 `Please continue.`，Chat Completions 的末条 `role:"tool"`，以及 Responses 的末条 `*_call_output` 输入会判为 `agent`，其余请求判为 `user`。
+  - `X-Interaction-Id`：无状态分层解析会话级 ID——优先读取入站会话头（`x-interaction-id`、`x-claude-code-session-id`、`x-session-affinity`、`x-opencode-session`、`x-opencode-parent-session-id`、`x-parent-session-id`、`x-opencode-session-id`、`x-session-id`、`session_id`；subagent 复用主会话/父会话 ID 共享缓存亲和），其次读取请求体 `prompt_cache_key` 或 `metadata.user_id` 中的会话 ID，最后回退到 `(system/instructions, 首条 user 消息)` 的内容指纹（完全无首条 user 内容时回退随机 UUID）；所有确定性来源一律结合 `identity` 经 RFC 4122 UUIDv5 归一为标准 UUID，保证多账号隔离与水平扩展一致性。
+  - `X-Interaction-Type`：合法入站 `x-interaction-type` 优先透传并规范为小写；否则 compact 请求发送 `conversation-compaction`，命中 subagent 头发送 `conversation-subagent`，其余常规请求发送 `conversation-agent`。
+  - 以上规则同时适用于直接转发和 Claude Code 优化模式（覆盖 `/chat/completions`、`/responses`、`/v1/messages`、`/v1/messages/count_tokens`）。
 
 #### 图片上传
 
@@ -297,11 +304,12 @@ curl "http://localhost:3000/copilot/chat/attachments?name=screenshot.png&content
 - **模型 profile**：`anthropicModelProfiles.ts` 维护 Claude 模型的 thinking/effort 能力。enabled-only 模型会去掉不支持的 `output_config.effort`，并把 `thinking.type=adaptive` 改成合法的 enabled 形态；adaptive-only 模型会把 `thinking.type=enabled` 改成 `adaptive`；预算会限制到 profile 上限并保持 `< max_tokens`，thinking 打开时会把强制工具选择 `any/tool` 改成 `auto`。
 - **请求体清理**：递归移除 `cache_control.scope`；删除 Claude Code 注入的易变 `# currentDate` 块；过滤无签名、占位或签名含 `@` 的历史 assistant `thinking` 块；去掉 `"Tool loaded."` 边界消息；合并普通 user message 内的 `tool_result + text`，但含 `tool_reference` 的 ToolSearch result 保持独立 content，避免构造 Copilot 不接受的混合 block；末尾 assistant message 后追加 `Please continue.`；非 `defer_loading` 的 `mcp__ide__executeCode` 会被移除。
 - **mid-conversation system**：对多数模型，历史中间位置的 `role:"system"` 会改成 `role:"user"`，并给首个 text block 加 `[Claude Code injected]\n` 前缀；仅 profile 标记可接受且位置合法的模型会保留原 system message。
-- **Headers / beta**：转发时使用 OpenCode 风格 header：OAuth `Authorization: Bearer`、`User-Agent: opencode/<version>`、`X-GitHub-Api-Version: 2026-06-01`、`Openai-Intent: conversation-edits` 和 `x-initiator`。`anthropic-version` 默认 `2023-06-01`；`anthropic-beta` 只保留允许的 token，并按请求内容派生 `interleaved-thinking-2025-05-14`、`context-management-2025-06-27`、`advanced-tool-use-2025-11-20`、`token-counting-2024-11-01`；会丢弃 `claude-code-*`、陈旧 prompt-caching 和已知 Copilot 不接受的全局 beta。
-- **请求意图**：沿用公共 POST 转发的 `x-initiator` 优先级；合法入站值优先于内容推断。无合法 header 时，普通用户请求发送 `user`，compact、`tool_result` 续轮和自动 continue 发送 `agent`；compact 无论 initiator 是否由 header 覆盖，都会额外发送 `x-interaction-type: conversation-other`。
+- **Headers / beta**：转发时使用 OpenCode 风格 header：OAuth `Authorization: Bearer`、`User-Agent: opencode/<version>`、`X-GitHub-Api-Version: 2026-08-01`、`Openai-Intent: conversation-edits`、`X-Interaction-Id`、`X-Interaction-Type` 和 `x-initiator`。`anthropic-version` 默认 `2023-06-01`；`anthropic-beta` 只保留允许的 token，并按请求内容派生 `interleaved-thinking-2025-05-14`、`context-management-2025-06-27`、`advanced-tool-use-2025-11-20`、`token-counting-2024-11-01`；会丢弃 `claude-code-*`、陈旧 prompt-caching 和已知 Copilot 不接受的全局 beta。
+- **请求意图与会话标识**：沿用公共 POST 转发的 `x-initiator`、`X-Interaction-Id`（内容指纹兜底基于已剥离 `# currentDate` 的预处理请求体）与 `X-Interaction-Type` 规则；compact 无论 initiator 是否由 header 覆盖，都会发送 `X-Interaction-Type: conversation-compaction`（除非入站显式传入合法 `x-interaction-type`）。
 - **视觉与不支持能力**：请求中出现 image content block（含 `tool_result` 内）时设置 `Copilot-Vision-Request: true`；该规则现已适用于所有端点和非优化模式，见[图片上传](#图片上传)。`/v1/files*` 返回 Anthropic 风格 `not_supported`；`web_search` / `web_search_*` server tool 会在本地前置拒绝，提示改用支持的模型/账号或 MCP 搜索工具。
 - **token count**：`/v1/messages/count_tokens` 复用同一套 body 预处理和前置错误检查，但不做图片上传改写，优先转发 Copilot；若上游返回 404/405/413/501，则用本地 JSON 长度估算 `{ input_tokens }`，其中每个 image block 固定按 1600 tokens 计、不计 base64 长度（旧估算会严重高估，可能过早触发 compact）。
 - **SSE**：`/v1/messages` 的 SSE 基本透传，保留 Copilot 扩展字段；仅过滤 Copilot 末尾的 OpenAI 风格 `[DONE]` 事件，避免 Claude Code 按 Anthropic SSE 解析时报错。
+- **Auto Mode Safeguards 适配**：Copilot API 当前会剥离 `dangerous-tool-use-*` beta 并在请求体含 `safeguards` 时返回 400。默认 `PROXY_SAFEGUARDS_MODE=classifier` 下，Proxy 会在 `/v1/messages` 与 `/v1/messages/count_tokens` 成对剥离 `safeguards` 与 `dangerous-tool-use-*`，并在 `/v1/messages` 成功响应中回填标准 `safeguard_results`（非流式写入顶层，流式仅暂存末尾 `message_delta` 与 `message_stop` 并在 `delta.safeguard_results` 注入后放出）：无 `tool_use` 零额外调用直接回 `available` + `{}`；有 `tool_use` 时统一打包发 1 次非流式分类器评估，异常/超时/漏评均严格 fail-closed 标为 `unavailable`。若上游已返回 `safeguard_results` 则原样透传；`strip` 模式仅做剥离，`off` 模式成对透传。
 
 当请求解析为非优化模式时，Proxy 不会因为请求来自 Claude Code 就拒绝；`POST /v1/messages` 仍会按 Anthropic Messages 形状直接转发，但不会做 Claude Code body 预处理，也不会开放 `/v1/messages/count_tokens`。
 
