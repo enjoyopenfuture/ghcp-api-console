@@ -411,9 +411,12 @@ ports:
 | `GITHUB_OAUTH_SCOPE` | `read:user` | Login Device Flow 请求的 scope。 |
 | `COPILOT_API_BASE_URL` | `https://api.githubcopilot.com` | Proxy 直接访问 Copilot API 的 base URL；GHE.com 为 `https://copilot-api.<subdomain>.ghe.com`。 |
 | `OPENCODE_VERSION` | 根模板为 `1.18.4` | 生成 Proxy/Login 的 `User-Agent: opencode/<version>`；如显式注入 `OPENCODE_USER_AGENT`，后者优先。 |
-| `GITHUB_API_VERSION` | `2026-06-01` | Proxy 发给 Copilot API 的 `X-GitHub-Api-Version`。 |
+| `GITHUB_API_VERSION` | `2026-08-01` | Proxy 发给 Copilot API 的 `X-GitHub-Api-Version`。 |
 | `PROXY_IMAGE_UPLOAD_MODE` | `always` | Proxy 把内联 base64 图片上传为 Copilot 附件 URL 的策略：`always` 全部上传；`auto` 仅在上游 body 超过端点上限（chat 5 MiB，responses/messages 32 MiB）时上传；`off` 不上传。上传失败时自动回退为内联 base64，只写一行 WARN 日志，不生成错误诊断记录。上传地址由 `GITHUB_BASE_URL` 自动推导，无需配置。 |
 | `PROXY_MAX_REQUEST_BODY_MB` | `64` | Proxy 入站 JSON body 上限（MiB），必须为正整数；客户端仍以内联 base64 发图，该值决定单个请求能携带多少、多大的图片，仅用于保护 Proxy 内存。 |
+| `PROXY_SAFEGUARDS_MODE` | `classifier` | Claude Code `auto` 模式服务端 `safeguards` 适配策略：`classifier`（默认）成对剥离发往 Copilot API 的 `safeguards` 与 `dangerous-tool-use-*`，并在响应中通过内置分类器回填 `safeguard_results`（无 `tool_use` 时零额外调用直接返回空结果集）；`strip` 仅成对剥离防上游 400；`off` 成对透传（预留给未来上游原生支持）。 |
+| `PROXY_SAFEGUARDS_CLASSIFIER_MODEL` | 空（自动选型） | 显式指定用于 `safeguards` 工具调用安全评估的 Copilot 模型 ID；留空时按当前账号 `/models` 自动选择轻量模型（优先 `claude-haiku-5.5`、`claude-haiku-4.5`、`gpt-4.1-mini`、`gpt-4o-mini`、`gpt-5-mini`，再匹配任意 `haiku`，最后兜底当前主请求模型）。若显式填写了当前账号不可用的模型，评估将返回 `unsupported`。 |
+| `PROXY_SAFEGUARDS_TIMEOUT_SECONDS` | `25` | 单次 `safeguards` 分类器调用的超时秒数（正整数）；超时或失败时按 fail-closed 原则标记为 `unavailable`，不会放行未评估动作。 |
 | `LOGIN_SSO_PROVIDER` | `custom` | 默认 SSO provider：`custom` 或 `azure`；任务参数可覆盖。 |
 | `AUTH_HEADLESS` | `true` | Playwright 是否无头运行。建议使用无头浏览器。 |
 
@@ -1196,6 +1199,8 @@ curl http://localhost:3000/responses \
 
 不要提交包含 `ANTHROPIC_AUTH_TOKEN` 的 settings 文件。
 
+使用 Claude Code 的 `auto` 模式时，默认配置（`PROXY_SAFEGUARDS_MODE=classifier`）会自动在 Proxy 侧完成 `safeguards` 成对剥离与工具调用安全评估，并在响应中回填 `safeguard_results`（发起一轮对话后在 Claude Code 执行 `/status` 可确认 **Auto mode server** 为 `Enabled`）。如需指定分类器模型可配置 `PROXY_SAFEGUARDS_CLASSIFIER_MODEL`；如只需剥离避免上游 400 且由客户端自行评估，可将 `PROXY_SAFEGUARDS_MODE` 设为 `strip`。
+
 ## 14. 安全与运维注意事项
 
 ### 14.1 不能提交或公开的内容
@@ -1274,6 +1279,7 @@ curl http://localhost:3000/responses \
 | Error Diagnostics 为空 | 诊断被关闭；错误发生在本地鉴权/校验而非 Copilot 上游；记录已轮转或清空 | 检查 `PROXY_ERROR_DIAGNOSTICS_ENABLED`，确认错误类型，再检查诊断目录和轮转配置。 |
 | Copilot OAuth 授权失败 | SSO 密码或 SAML 流程不正确；用户没有 seat；OAuth client/scope 配置错误；GitHub 页面或后端变化 | 检查 `GITHUB_OAUTH_CLIENT_ID`、`GITHUB_OAUTH_SCOPE`、seat 状态和 Login task 日志，然后在 Proxy Accounts 重新授权。 |
 | 原本有效的 Copilot OAuth 变为 `expired` | Copilot API 返回未授权，Proxy 已使当前 token 失效 | 确认用户 seat 和组织策略仍有效，再从 Proxy Accounts 重新授权或导入新的 Copilot OAuth token。 |
+| Claude Code `auto` 模式提示 `session isn't eligible`、`/status` 显示 `Auto mode server: Disabled`，或工具调用频繁提示无安全裁决 | `PROXY_SAFEGUARDS_MODE` 为 `strip`；显式配置的 `PROXY_SAFEGUARDS_CLASSIFIER_MODEL` 在当前账号 `/models` 不可用（返回 `unsupported`）；或分类器调用超时/异常触发 fail-closed（`unavailable`） | 确认 `PROXY_SAFEGUARDS_MODE=classifier`，将 `PROXY_SAFEGUARDS_CLASSIFIER_MODEL` 留空自动选型或改为 `/v1/models` 可见的轻量模型，按需调整 `PROXY_SAFEGUARDS_TIMEOUT_SECONDS`，并查看 proxy 日志中的 `[proxy:safeguards]` 记录。 |
 
 ## 16. 完成配置后的验收清单
 
