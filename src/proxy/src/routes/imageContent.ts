@@ -10,8 +10,11 @@ export interface InlineImage {
 type RecordMapper = (record: Record<string, unknown>) => Record<string, unknown>;
 
 interface ImageRules {
-  /** Copy-on-write map over every image part (inline or URL) in document order. */
-  mapImageParts(body: Record<string, unknown>, mapPart: RecordMapper): Record<string, unknown>;
+  /**
+   * Copy-on-write map over image parts (inline or URL) in document order. `uploadableOnly` skips parts where
+   * Copilot does not resolve attachment URLs, so those images must stay inline.
+   */
+  mapImageParts(body: Record<string, unknown>, mapPart: RecordMapper, uploadableOnly: boolean): Record<string, unknown>;
   inlineImage(part: Record<string, unknown>): InlineImage | undefined;
   urlPart(part: Record<string, unknown>, url: string, image: InlineImage): Record<string, unknown>;
 }
@@ -41,14 +44,18 @@ const MESSAGES_RULES: ImageRules = {
 /** True when the body carries any image content (inline or URL) — OpenCode's Copilot-Vision-Request rule. */
 export function containsImageContent(path: CopilotApiPath, body: Record<string, unknown>): boolean {
   let found = false;
-  imageRules(path).mapImageParts(body, (part) => {
-    found = true;
-    return part;
-  });
+  imageRules(path).mapImageParts(
+    body,
+    (part) => {
+      found = true;
+      return part;
+    },
+    false,
+  );
   return found;
 }
 
-/** Inline base64 images in document order (duplicates included). */
+/** Uploadable inline base64 images in document order (duplicates included). */
 export function collectInlineImages(path: CopilotApiPath, body: Record<string, unknown>): InlineImage[] {
   const images: InlineImage[] = [];
   // Reuses the replace walk so collected images match the order resolveUrl sees them.
@@ -60,7 +67,7 @@ export function collectInlineImages(path: CopilotApiPath, body: Record<string, u
 }
 
 /**
- * Copy-on-write rewrite: every inline image for which resolveUrl returns a URL is replaced by the
+ * Copy-on-write rewrite: every uploadable inline image for which resolveUrl returns a URL is replaced by the
  * endpoint's URL form. Returns the SAME body object when nothing was replaced; never mutates input.
  */
 export function replaceInlineImages(
@@ -69,12 +76,16 @@ export function replaceInlineImages(
   resolveUrl: (image: InlineImage) => string | undefined,
 ): Record<string, unknown> {
   const rules = imageRules(path);
-  return rules.mapImageParts(body, (part) => {
-    const image = rules.inlineImage(part);
-    if (!image) return part;
-    const url = resolveUrl(image);
-    return url ? rules.urlPart(part, url, image) : part;
-  });
+  return rules.mapImageParts(
+    body,
+    (part) => {
+      const image = rules.inlineImage(part);
+      if (!image) return part;
+      const url = resolveUrl(image);
+      return url ? rules.urlPart(part, url, image) : part;
+    },
+    true,
+  );
 }
 
 /** Parses `data:image/<subtype>[;param...];base64,<payload>`; undefined for anything else. */
@@ -116,11 +127,20 @@ function chatUrlPart(part: Record<string, unknown>, url: string, image: InlineIm
   return { ...part, image_url: { ...recordField(part.image_url), url, media_type: image.mediaType } };
 }
 
-function mapResponsesImageParts(body: Record<string, unknown>, mapPart: RecordMapper): Record<string, unknown> {
+function mapResponsesImageParts(
+  body: Record<string, unknown>,
+  mapPart: RecordMapper,
+  uploadableOnly: boolean,
+): Record<string, unknown> {
   const mapParts = (parts: unknown) => mapPartsOfType(parts, 'input_image', mapPart);
-  // `output` carries the list output of function_call_output items.
   return mapField(body, 'input', (input) =>
-    mapRecords(input, (item) => mapField(mapField(item, 'content', mapParts), 'output', mapParts)),
+    mapRecords(input, (item) => {
+      const mapped = mapField(item, 'content', mapParts);
+      // `output` carries list outputs of tool results. Copilot resolves attachment URLs only in function_call_output;
+      // others (e.g. Codex exec's custom_tool_call_output) reach the model verbatim, which cannot fetch the URL.
+      if (uploadableOnly && item.type !== 'function_call_output') return mapped;
+      return mapField(mapped, 'output', mapParts);
+    }),
   );
 }
 

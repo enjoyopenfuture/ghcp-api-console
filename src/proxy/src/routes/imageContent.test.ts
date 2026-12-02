@@ -98,6 +98,15 @@ test('rewrites Responses input_image parts in message content and function_call_
   assert.deepEqual(body, snapshot);
 });
 
+test('keeps Responses custom_tool_call_output images inline while still detecting them', () => {
+  const output = { type: 'custom_tool_call_output', call_id: 'call_1', output: [{ type: 'input_image', image_url: PNG_DATA_URL }] };
+  const body = { input: [{ type: 'custom_tool_call', call_id: 'call_1', name: 'exec', input: 'screenshot' }, output] };
+
+  assert.equal(containsImageContent('/responses', body), true);
+  assert.deepEqual(collectInlineImages('/responses', body), []);
+  assert.equal(replaceInlineImages('/responses', body, uploaded), body);
+});
+
 test('treats string Responses input as image-free', () => {
   const body = { input: 'Describe the attached diagram.' };
 

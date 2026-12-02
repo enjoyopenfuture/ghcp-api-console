@@ -218,7 +218,7 @@ Content-Type: application/octet-stream
 | 端点 | 识别的内联图片 | 改写为 |
 | --- | --- | --- |
 | `/chat/completions` | `messages[].content[]` 中 `type:"image_url"`，且 `image_url.url`（或字符串形式的 `image_url`）为 `data:image/*;base64,...` | `image_url: { url, media_type, ...其他字段（如 detail） }`；Copilot 要求 URL 图片带 `media_type`。 |
-| `/responses` | `input[]` 项的 `content[]` 和 `output[]`（如 `function_call_output` 的列表输出）中 `type:"input_image"`，且 `image_url` 为 data URL | `image_url: "<url>"`，保留 `detail`。 |
+| `/responses` | `input[]` 项的 `content[]`，以及 `function_call_output` 列表输出 `output[]` 中 `type:"input_image"`，且 `image_url` 为 data URL | `image_url: "<url>"`，保留 `detail`。其他项的 `output[]`（如 Codex exec 的 `custom_tool_call_output`）保持内联：Copilot 不解析其中的附件 URL，会原样交给模型而无法下载。 |
 | `/v1/messages` | `messages[].content[]` 及 `tool_result.content[]` 中 `type:"image"`、`source.type:"base64"` 的 block | `source: { type: "url", url }`，保留 `cache_control`。 |
 
 已经是 http(s) URL 的图片、`file_id`、非图片 data URL（如 PDF），以及 `/v1/messages/count_tokens` 的 body 都原样透传。
