@@ -13,7 +13,10 @@ import { createLoginTask } from '../clients/loginClient.js';
 import { config } from '../config.js';
 import { Logger } from '../logger.js';
 import type { CopilotAuthContext } from './copilotAuth.js';
+import { CopilotApiError, validateCopilotOauthToken } from './copilotClient.js';
 import { prepareLoginAuthorization } from '../accounts/loginAuthorization.js';
+
+export type UpstreamUnauthorizedVerdict = 'invalidated' | 'token_valid' | 'inconclusive';
 
 export class CopilotAuthNotReadyError extends Error {
   constructor(
@@ -30,6 +33,7 @@ export class CopilotAuthNotReadyError extends Error {
 class CopilotAuthManager {
   private readonly logger = new Logger('copilot-auth-manager');
   private readonly initializing = new Map<string, { prepared: Promise<void>; completed: Promise<void> }>();
+  private readonly unauthorizedChecks = new Map<string, Promise<UpstreamUnauthorizedVerdict>>();
 
   async getAuth(identity: string): Promise<CopilotAuthContext> {
     const account = await getAccount(identity);
@@ -92,6 +96,39 @@ class CopilotAuthManager {
 
   invalidate(identity: string, expectedToken: string): Promise<boolean> {
     return invalidateCopilotOauthToken(identity, expectedToken, 'expired');
+  }
+
+  /**
+   * Copilot also answers 401 for request content it rejects (e.g. Responses items produced by another account),
+   * so a 401 from an LLM call only clears the token once GET /models confirms the token itself is rejected.
+   */
+  handleUpstreamUnauthorized(identity: string, token: string): Promise<UpstreamUnauthorizedVerdict> {
+    const key = `${identity}\0${token}`;
+    const existing = this.unauthorizedChecks.get(key);
+    if (existing) return existing;
+    const check = this.verifyUnauthorizedToken(identity, token).finally(() => {
+      if (this.unauthorizedChecks.get(key) === check) this.unauthorizedChecks.delete(key);
+    });
+    this.unauthorizedChecks.set(key, check);
+    return check;
+  }
+
+  private async verifyUnauthorizedToken(identity: string, token: string): Promise<UpstreamUnauthorizedVerdict> {
+    try {
+      await validateCopilotOauthToken(identity, token);
+    } catch (err) {
+      if (err instanceof CopilotApiError && err.status === 401) {
+        await this.invalidate(identity, token);
+        return 'invalidated';
+      }
+      this.logger.warn('upstream-401-verify-failed', 'Could not verify the OAuth token after an upstream 401; keeping it', {
+        identity,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return 'inconclusive';
+    }
+    this.logger.warn('upstream-401-token-valid', 'Upstream answered 401 but the OAuth token is still valid; keeping it', { identity });
+    return 'token_valid';
   }
 
   private async beginIdentityInitialization(identity: string): Promise<void> {

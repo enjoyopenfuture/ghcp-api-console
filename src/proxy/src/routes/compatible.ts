@@ -209,6 +209,10 @@ async function handleForward(req: Request, res: Response, path: CopilotApiPath):
     const model = typeof prepared.body.model === 'string' ? prepared.body.model : requestedModel;
     const diagnostics = createErrorDiagnosticContext(req, identity, path, model);
     const upstream = await forwardAuthenticated(identity, path, prepared.body, model, diagnostics, prepared.forwardOptions);
+    if (upstream.tokenValid) {
+      await sendUpstreamContentRejection(req, res, upstream.response, upstream.request, { identity, path, model }, diagnostics);
+      return;
+    }
     await pipeAndRecord(upstream.response, upstream.request, res, { identity, path, model }, diagnostics, prepared.pipeOptions);
   } catch (err) {
     if (!(err instanceof HandledUpstreamStreamError)) {
@@ -241,6 +245,10 @@ async function handleCountTokens(req: Request, res: Response, claudeCodeOptimize
     const model = typeof prepared.body.model === 'string' ? prepared.body.model : requestedModel;
     const diagnostics = createErrorDiagnosticContext(req, identity, path, model);
     const upstream = await forwardAuthenticated(identity, path, prepared.body, model, diagnostics, prepared.forwardOptions);
+    if (upstream.tokenValid) {
+      await sendUpstreamContentRejection(req, res, upstream.response, upstream.request, { identity, path, model }, diagnostics);
+      return;
+    }
     if (isTokenCountFallbackStatus(upstream.response.status)) {
       await recordTokenCountFallbackFailure(upstream.response, upstream.request, diagnostics);
       const inputTokens = estimateInputTokens(prepared.body);
@@ -313,7 +321,7 @@ async function forwardAuthenticated(
   model: string,
   diagnostics: ErrorDiagnosticContext,
   options?: ForwardCopilotRequestOptions,
-): Promise<{ response: globalThis.Response; request: PreparedCopilotRequest }> {
+): Promise<{ response: globalThis.Response; request: PreparedCopilotRequest; tokenValid: boolean }> {
   const copilot = await copilotAuthManager.getAuth(identity);
   try {
     await assertModelSupportsPath(copilot, path, model, diagnostics);
@@ -330,14 +338,60 @@ async function forwardAuthenticated(
     await recordFetchFailure(diagnostics, request, err);
     throw err;
   }
+  let tokenValid = false;
   if (response.status === 401) {
-    await copilotAuthManager.invalidate(identity, copilot.accessToken);
+    tokenValid = await copilotAuthManager.handleUpstreamUnauthorized(identity, copilot.accessToken) === 'token_valid';
   }
   if (attachments.attachmentKeys.length > 0 && ATTACHMENT_REJECTION_STATUSES.has(response.status)) {
     // No automatic retry: evicting lets the next request re-upload instead of reusing a bad URL.
     evictImageAttachments(identity, attachments.attachmentKeys);
   }
-  return { response, request };
+  return { response, request, tokenValid };
+}
+
+/**
+ * Upstream answered 401 although the OAuth token is still valid, so Copilot rejected the request content
+ * (e.g. Responses history items produced by another account). Report it as a client request error.
+ */
+async function sendUpstreamContentRejection(
+  req: Request,
+  res: Response,
+  upstream: globalThis.Response,
+  upstreamRequest: PreparedCopilotRequest,
+  stat: { identity: string; path: CopilotApiPath; model?: string },
+  diagnostics: ErrorDiagnosticContext,
+): Promise<void> {
+  let text = '';
+  if (!upstream.body) {
+    await recordHttpFailure(diagnostics, upstreamRequest, upstream);
+  } else {
+    try {
+      const body = await readBufferedBody(upstream.body);
+      await recordHttpFailure(diagnostics, upstreamRequest, upstream, body.capture);
+      text = body.buffer.toString('utf8');
+    } catch (err) {
+      if (!(err instanceof ResponseStreamReadError)) throw err;
+      await recordStreamFailure(diagnostics, upstreamRequest, upstream, err.capture, err.cause);
+    }
+  }
+  const detail = upstreamErrorMessage(text);
+  const message = 'Copilot rejected the request content with HTTP 401 although the account credential is valid'
+    + (detail ? `: ${detail}${/[.!?。]$/.test(detail) ? '' : '.'}` : '.')
+    + ' The request may carry conversation history (e.g. Responses items) produced by another account; start a new session or remove those items.';
+  sendOpenAiLikeError(req, res, 400, message, 'invalid_request_error');
+  await recordRequestStat({ ...stat, success: false, failureReason: `HTTP ${upstream.status}` });
+}
+
+function upstreamErrorMessage(text: string): string {
+  let message = text.trim();
+  try {
+    const error = recordField(recordField(JSON.parse(message))?.error);
+    const nested = stringField(error?.message)?.trim();
+    if (nested) message = nested;
+  } catch {
+    // Not JSON; keep the raw text.
+  }
+  return message.length > 500 ? `${message.slice(0, 500)}…` : message;
 }
 
 export async function pipeAndRecord(
